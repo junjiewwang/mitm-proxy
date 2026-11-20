@@ -6,7 +6,8 @@ server:
 # 正向代理配置
 proxy:
   enable: true
-  listen: ":8081"
+  # 显式绑定 IPv4 + 避开 8081（与 CodeBuddy IDE 内置服务冲突）
+  listen: "127.0.0.1:18081"
   cert_dir: "certs"
   hosts_file: "hosts.txt"
   intercept_domains: []

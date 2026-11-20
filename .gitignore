@@ -11,3 +11,7 @@ bin
 .codebuddy
 coverage.out
 coverage.html
+
+# 进程管理运行时产物
+.mitm-proxy.pid
+mitm-proxy.log

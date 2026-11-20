@@ -1,8 +1,10 @@
-.PHONY: build test clean release lint vet cover cover-func cover-html
+.PHONY: build test clean release lint vet cover cover-func cover-html start stop restart status
 
 BINARY_NAME := mitm-proxy
 MAIN_PATH   := ./cmd/mitm-proxy
 BIN_DIR     := bin
+PID_FILE    := .mitm-proxy.pid
+LOG_FILE    := mitm-proxy.log
 VERSION     := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 BUILD_TIME  := $(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
 LDFLAGS     := -ldflags "-s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME)"
@@ -77,6 +79,43 @@ clean:
 	rm -rf $(BIN_DIR)
 	rm -rf dist/
 	rm -f $(COVER_PROFILE) coverage.html
+	rm -f $(PID_FILE) $(LOG_FILE)
+
+# === 进程管理 ===
+
+# start 后台启动代理（编译后 nohup 运行，pid 写入 PID_FILE）
+start:
+	@if [ -f $(PID_FILE) ] && kill -0 $$(cat $(PID_FILE)) 2>/dev/null; then \
+		echo "Already running (pid $$(cat $(PID_FILE)))"; \
+	else \
+		$(MAKE) build && \
+		nohup $(BIN_DIR)/$(BINARY_NAME) config.yaml > $(LOG_FILE) 2>&1 & \
+		echo $$! > $(PID_FILE); \
+		echo "Started (pid $$(cat $(PID_FILE))), log: $(LOG_FILE)"; \
+	fi
+
+# stop 停止后台代理
+stop:
+	@if [ -f $(PID_FILE) ]; then \
+		pid=$$(cat $(PID_FILE)); \
+		if kill -0 $$pid 2>/dev/null; then \
+			kill $$pid && echo "Stopped (pid $$pid)"; \
+		else \
+			echo "Process $$pid not running, cleaning pid file"; \
+		fi; \
+		rm -f $(PID_FILE); \
+	else \
+		echo "Not running (no pid file)"; \
+	fi
+
+restart: stop start
+
+status:
+	@if [ -f $(PID_FILE) ] && kill -0 $$(cat $(PID_FILE)) 2>/dev/null; then \
+		echo "Running (pid $$(cat $(PID_FILE)))"; \
+	else \
+		echo "Not running"; \
+	fi
 
 # === 发布 ===
 
@@ -101,6 +140,10 @@ help:
 	@echo "  clean       - Remove build artifacts"
 	@echo "  release     - Lint + test + build-all"
 	@echo "  install-ca  - Install CA cert into system trust store"
+	@echo "  start       - Build & run proxy in background (nohup)"
+	@echo "  stop        - Stop background proxy"
+	@echo "  restart     - stop + start"
+	@echo "  status      - Show proxy process status"
 	@echo ""
 	@echo "Quick start:"
 	@echo "  make install-ca  # First time: install & trust CA certificate"
