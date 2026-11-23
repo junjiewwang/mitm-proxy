@@ -33,11 +33,11 @@ type ForwardProxy struct {
 	pooledClient *http.Client // MITM 透传（连接池复用 TLS）
 
 	// 通用架构接口（通过依赖注入）
-	interceptMatcher InterceptMatcher  // 域名是否需要 MITM
-	upstreamResolver UpstreamResolver  // hosts 映射解析
-	requestMatcher   RequestMatcher    // 请求规则匹配
-	requestProcessor RequestProcessor  // 匹配后的请求处理器
-	traceRecorder    TraceRecorder     // 请求追踪记录器（可选）
+	interceptMatcher InterceptMatcher // 域名是否需要 MITM
+	upstreamResolver UpstreamResolver // hosts 映射解析
+	requestMatcher   RequestMatcher   // 请求规则匹配
+	requestProcessor RequestProcessor // 匹配后的请求处理器
+	traceRecorder    TraceRecorder    // 请求追踪记录器（可选）
 }
 
 // ProxyOption ForwardProxy 的可选配置
@@ -68,6 +68,15 @@ func WithTraceRecorder(r TraceRecorder) ProxyOption {
 	return func(p *ForwardProxy) { p.traceRecorder = r }
 }
 
+// WithHTTPClient 注入普通 HTTP 代理转发客户端；nil 表示保留默认客户端。
+func WithHTTPClient(c *http.Client) ProxyOption {
+	return func(p *ForwardProxy) {
+		if c != nil {
+			p.httpClient = c
+		}
+	}
+}
+
 // NewForwardProxy 创建正向代理实例
 func NewForwardProxy(cfg *ProxyConfig, opts ...ProxyOption) (*ForwardProxy, error) {
 	ca, err := LoadOrGenerateCA(cfg.CertDir)
@@ -80,12 +89,7 @@ func NewForwardProxy(cfg *ProxyConfig, opts ...ProxyOption) (*ForwardProxy, erro
 		caCert: ca,
 	}
 
-	// 应用可选配置
-	for _, opt := range opts {
-		opt(p)
-	}
-
-	// 普通 HTTP 客户端
+	// 普通 HTTP 客户端（默认值，可被 WithHTTPClient 覆盖）
 	p.httpClient = &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
@@ -120,6 +124,11 @@ func NewForwardProxy(cfg *ProxyConfig, opts ...ProxyOption) (*ForwardProxy, erro
 
 	// 连接管理器 — 有界 MITM 连接 + LRU 淘汰
 	p.ConnMgr = NewConnManager(100, 10*time.Second)
+
+	// 在默认值之后应用 options，保证 WithHTTPClient 等覆盖生效
+	for _, opt := range opts {
+		opt(p)
+	}
 
 	return p, nil
 }
@@ -448,8 +457,6 @@ func (p *ForwardProxy) handleMITM(w http.ResponseWriter, r *http.Request, hostna
 	writerWg.Wait()
 }
 
-
-
 // processForward 透传请求到原始目标服务器，返回构建好的 HTTP 响应（不直接写 conn）
 // 注意：返回的 resp.Body 需要调用方在写完后 Close，以释放上游连接回连接池
 func (p *ForwardProxy) processForward(r *http.Request, hostname string) *http.Response {
@@ -615,8 +622,8 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 复制 header
-	for k, vv := range r.Header {
+	// 复制 header（复用公共 helper 排除 hop-by-hop，避免把代理痕迹透传给上游）
+	for k, vv := range FilterHopByHop(r.Header) {
 		for _, v := range vv {
 			proxyReq.Header.Add(k, v)
 		}

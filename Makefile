@@ -83,39 +83,53 @@ clean:
 
 # === 进程管理 ===
 
-# start 后台启动代理（编译后 nohup 运行，pid 写入 PID_FILE）
+# 通用停止/状态宏：$(1)=pidfile $(2)=显示名
+define svc-stop
+	@if [ -f $(1) ]; then \
+		pid=$$(cat $(1)); \
+		if kill -0 $$pid 2>/dev/null; then \
+			kill $$pid && echo "$(2) stopped (pid $$pid)"; \
+			for i in $$(seq 1 20); do kill -0 $$pid 2>/dev/null || break; sleep 0.25; done; \
+		else \
+			echo "$(2) process $$pid not running, cleaning pid file"; \
+		fi; \
+		rm -f $(1); \
+	else \
+		echo "$(2) not running (no pid file)"; \
+	fi
+endef
+
+define svc-status
+	@if [ -f $(1) ] && kill -0 $$(cat $(1)) 2>/dev/null; then \
+		echo "$(2) running (pid $$(cat $(1)))"; \
+	else \
+		echo "$(2) not running"; \
+	fi
+endef
+
+# start 后台启动 18081 浏览器代理（编译后 nohup 运行，pid 写入 PID_FILE）
 start:
 	@if [ -f $(PID_FILE) ] && kill -0 $$(cat $(PID_FILE)) 2>/dev/null; then \
-		echo "Already running (pid $$(cat $(PID_FILE)))"; \
+		echo "mitm-proxy already running (pid $$(cat $(PID_FILE)))"; \
 	else \
-		$(MAKE) build && \
+		$(MAKE) build; \
 		nohup $(BIN_DIR)/$(BINARY_NAME) config.yaml > $(LOG_FILE) 2>&1 & \
 		echo $$! > $(PID_FILE); \
-		echo "Started (pid $$(cat $(PID_FILE))), log: $(LOG_FILE)"; \
+		sleep 1; \
+		if kill -0 $$(cat $(PID_FILE)) 2>/dev/null; then \
+			echo "mitm-proxy started (pid $$(cat $(PID_FILE))), log: $(LOG_FILE)"; \
+		else \
+			echo "mitm-proxy failed to start; tail of $(LOG_FILE):"; tail -20 $(LOG_FILE); rm -f $(PID_FILE); exit 1; \
+		fi; \
 	fi
 
-# stop 停止后台代理
 stop:
-	@if [ -f $(PID_FILE) ]; then \
-		pid=$$(cat $(PID_FILE)); \
-		if kill -0 $$pid 2>/dev/null; then \
-			kill $$pid && echo "Stopped (pid $$pid)"; \
-		else \
-			echo "Process $$pid not running, cleaning pid file"; \
-		fi; \
-		rm -f $(PID_FILE); \
-	else \
-		echo "Not running (no pid file)"; \
-	fi
+	$(call svc-stop,$(PID_FILE),mitm-proxy)
 
 restart: stop start
 
 status:
-	@if [ -f $(PID_FILE) ] && kill -0 $$(cat $(PID_FILE)) 2>/dev/null; then \
-		echo "Running (pid $$(cat $(PID_FILE)))"; \
-	else \
-		echo "Not running"; \
-	fi
+	$(call svc-status,$(PID_FILE),mitm-proxy)
 
 # === 发布 ===
 
@@ -140,7 +154,7 @@ help:
 	@echo "  clean       - Remove build artifacts"
 	@echo "  release     - Lint + test + build-all"
 	@echo "  install-ca  - Install CA cert into system trust store"
-	@echo "  start       - Build & run proxy in background (nohup)"
+	@echo "  start       - Build & run 18081 proxy in background (nohup)"
 	@echo "  stop        - Stop background proxy"
 	@echo "  restart     - stop + start"
 	@echo "  status      - Show proxy process status"
