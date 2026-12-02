@@ -1,8 +1,14 @@
 // ========================================
 // Proxy Manager — Frontend Application
 // ========================================
+import { createEventStore } from './event-store.js';
+import { createInsights } from './insights.js';
+
 (function () {
   'use strict';
+
+  const eventStore = createEventStore({ limit: 2000 });
+  let insights = null;
 
   // ========== State ==========
   const state = {
@@ -16,6 +22,8 @@
     reqPaused: false,
     reqDetailId: null,
     clearedAt: null,
+    reqTimeRange: null,
+    eventsReady: false,
     treeView: true,           // 树状分组视图
     treeGroups: {},           // {hostname: {rows: [], expanded: true}}
     lastErrors: [],
@@ -216,17 +224,33 @@
   }
 
   // ========== Tab Navigation ==========
+  function activateTab(target) {
+    const tab = document.querySelector('.tab[data-tab="' + target + '"]');
+    const content = $('#tab-' + target);
+    if (!tab || !content) return;
+    $$('.tab').forEach(t => t.classList.remove('active'));
+    $$('.tab-content').forEach(c => c.classList.remove('active'));
+    tab.classList.add('active');
+    content.classList.add('active');
+    if (target === 'status') {
+      refreshStatus();
+      refreshCAStatus();
+    }
+    if (target === 'insights') {
+      refreshInsights();
+      if (insights) {
+        insights.refresh();
+        requestAnimationFrame(() => insights.resize());
+      }
+    }
+    if (target === 'debug') initDebugTab();
+    if (target === 'requests') { initRequestsTab(); loadRequests(); }
+  }
+
   function initTabs() {
     $$('.tab').forEach(tab => {
       tab.addEventListener('click', function () {
-        const target = this.dataset.tab;
-        $$('.tab').forEach(t => t.classList.remove('active'));
-        $$('.tab-content').forEach(c => c.classList.remove('active'));
-        this.classList.add('active');
-        $('#tab-' + target).classList.add('active');
-        if (target === 'status') { refreshStatus(); refreshDiagnostics(); refreshCAStatus(); }
-        if (target === 'debug') initDebugTab();
-        if (target === 'requests') { initRequestsTab(); loadRequests(); }
+        activateTab(this.dataset.tab);
       });
     });
   }
@@ -883,12 +907,46 @@
   }
 
   // ========== SSE Live Events ==========
+  async function loadRecentEvents() {
+    const first = await api.getRequests({ limit: 1000, offset: 0 });
+    const total = Math.min(Number(first.total) || 0, 2000);
+    const pages = [first.results || []];
+    const requests = [];
+    for (let offset = 1000; offset < total; offset += 1000) {
+      requests.push(api.getRequests({ limit: 1000, offset }));
+    }
+    const remaining = await Promise.all(requests);
+    remaining.forEach(page => pages.push(page.results || []));
+    return pages.flat();
+  }
+
   function connectSSE() {
     if (state.sse) state.sse.close();
+    let syncing = true;
+    let pending = [];
     state.sse = new EventSource('/api/events');
-    state.sse.onopen = () => { state.sseConnected = true; updateSSEStatus(); };
+    state.sse.onopen = async () => {
+      state.sseConnected = true;
+      updateSSEStatus();
+      syncing = true;
+      pending = [];
+      state.eventsReady = true;
+      try {
+        const buffered = await loadRecentEvents();
+        eventStore.synchronize(buffered, pending);
+      } catch (err) {
+        console.error('Initial event synchronization failed:', err);
+        eventStore.synchronize([], pending);
+      } finally {
+        pending = [];
+        syncing = false;
+      }
+    };
     state.sse.onmessage = function (e) {
-      try { onReqEvent(JSON.parse(e.data)); } catch (err) {}
+      let evt;
+      try { evt = JSON.parse(e.data); } catch (err) { return; }
+      if (syncing) pending.push(evt);
+      else eventStore.append(evt);
     };
     state.sse.onerror = () => { state.sseConnected = false; updateSSEStatus(); };
   }
@@ -956,18 +1014,28 @@
   function reqMatchesFilter(evt) {
     var tf = $('#reqFilterType'), sf = $('#reqFilterScript'), rf = $('#reqFilterRuleType');
     var st = $('#reqFilterStatus'), uf = $('#reqFilterURL');
-    if (tf && tf.value && evt.type !== tf.value) return false;
+    if (tf && tf.value) {
+      var type = tf.value;
+      if (type === 'rules' && evt.type !== 'match' && evt.type !== 'replay') return false;
+      if (type === 'other' && ['match', 'replay', 'forward', 'tunnel', 'error'].includes(evt.type)) return false;
+      if (type !== 'rules' && type !== 'other' && evt.type !== type) return false;
+    }
     if (sf && sf.value && evt.script !== sf.value) return false;
     if (rf && rf.value && evt.rule_type !== rf.value) return false;
     if (st && st.value) {
-      var code = evt.status;
+      var code = Number(evt.status) || 0;
       var sv = st.value;
+      if (sv === '0' && code !== 0) return false;
       if (sv === '2xx' && !(code >= 200 && code < 300)) return false;
       if (sv === '3xx' && !(code >= 300 && code < 400)) return false;
       if (sv === '4xx' && !(code >= 400 && code < 500)) return false;
       if (sv === '5xx' && !(code >= 500 && code < 600)) return false;
     }
     if (uf && uf.value && (!evt.url || evt.url.toLowerCase().indexOf(uf.value.toLowerCase()) === -1)) return false;
+    if (state.reqTimeRange) {
+      var timestamp = Date.parse(evt.time);
+      if (!Number.isFinite(timestamp) || timestamp < state.reqTimeRange.start || timestamp >= state.reqTimeRange.end) return false;
+    }
     return true;
   }
 
@@ -1016,88 +1084,21 @@
     if (el) el.textContent = state.requests.length + ' events';
   }
 
-  // ========== Diagnostics ==========
-  async function refreshDiagnostics() {
+  // ========== Insights Data ==========
+  async function refreshRuleStats() {
     try {
       const diag = await api.getDiagnostics();
-      renderDiagnostics(diag);
-    } catch (e) {
-      console.error('Diagnostics failed:', e);
-      const tbody = $('#diagMatchBody');
-      if (tbody) tbody.innerHTML = '<tr><td colspan="7" style="color:var(--red);text-align:center">Error: ' + escapeHtml(e.message) + '</td></tr>';
-    }
-  }
-
-  function renderDiagnostics(diag) {
-    // Script cards
-    const cardsEl = $('#diagScriptCards');
-    if (!cardsEl) { console.warn('diagScriptCards not found'); return; }
-    cardsEl.innerHTML = '';
-    (diag.scripts || []).sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id)).forEach(s => {
-      const card = document.createElement('div');
-      card.className = 'diag-script-card ' + (s.enabled ? 'enabled' : 'disabled');
-      card.innerHTML = '<div class="sc-name">' + (s.enabled ? '🟢 ' : '🔴 ') + escapeHtml(s.name || s.id) + '</div>' +
-        '<div class="sc-meta">P:' + s.priority + ' | ' + s.rules + ' rules | ' + s.intercepts + ' int' +
-        (s.has_js ? ' | JS' : '') + '</div>' +
-        '<div class="sc-hits">Hits: ' + fmtNumber(s.hits) + '</div>';
-      cardsEl.appendChild(card);
-    });
-
-    // Tab counts
-    const proxyCount = (diag.proxy_events || []).length;
-    const scriptCount = (diag.script_events || []).length;
-    const totalCount = proxyCount + scriptCount;
-    $('#diagMatchCount').textContent = totalCount + ' total (' + proxyCount + ' proxy + ' + scriptCount + ' script)';
-    // Update tab labels
-    $$('.diag-tab').forEach(tab => {
-      const t = tab.dataset.tab;
-      const n = t === 'proxy' ? proxyCount : t === 'script' ? scriptCount : 0;
-      const base = t === 'proxy' ? 'Proxy 代理' : 'Script 脚本';
-      tab.textContent = base + ' (' + n + ')';
-    });
-
-    renderMatchTable();
-  }
-
-  function renderMatchTable() {
-    const tbody = $('#diagMatchBody');
-    if (!tbody) return;
-    tbody.innerHTML = '';
-
-    const activeTab = document.querySelector('.diag-tab.active');
-    const tab = activeTab ? activeTab.dataset.tab : 'proxy';
-    fetch('/api/diagnostics').then(r => r.json()).then(diag => {
-      const events = tab === 'proxy' ? (diag.proxy_events || []).reverse()
-                                     : (diag.script_events || []).reverse();
-      if (events.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="diag-empty">No ' + tab + ' matches yet</td></tr>';
-        return;
+      if (insights) insights.updateDiagnostics(diag);
+      if (diag.summary) {
+        $('#statScripts').textContent = diag.summary.enabled_scripts + '/' + diag.summary.total_scripts;
+        $('#statRules').textContent = diag.summary.total_rules;
+        $('#statHits').textContent = fmtNumber(diag.summary.total_hits);
       }
-      events.forEach(m => {
-        const tr = document.createElement('tr');
-        const statCls = (m.status >= 200 && m.status < 400) ? 'stat-ok' : 'stat-error';
-        // 显示完整 URL，target 也完整
-        tr.innerHTML =
-          '<td class="time-cell">' + fmtTime(m.time) + '</td>' +
-          '<td>' + escapeHtml(m.method || '--') + '</td>' +
-          '<td class="url-cell" title="' + escapeHtml(m.url || '') + '">' + escapeHtml(m.url || '--') + '</td>' +
-          '<td class="target-cell" title="' + escapeHtml(m.target || '') + '">' + escapeHtml(m.target || '--') + '</td>' +
-          '<td>' + escapeHtml(m.script || '--') + '</td>' +
-          '<td class="' + statCls + '">' + (m.status || '--') + (m.error ? ' <span class="diag-target">err</span>' : '') + '</td>' +
-          '<td>' + fmtLatency(m.latency_ms) + '</td>';
-        tbody.appendChild(tr);
-      });
-    });
-  }
-
-  function initDiagTabs() {
-    $$('.diag-tab').forEach(tab => {
-      tab.addEventListener('click', function () {
-        $$('.diag-tab').forEach(t => t.classList.remove('active'));
-        this.classList.add('active');
-        renderMatchTable();
-      });
-    });
+      $('#insightsStatsStatus').textContent = 'Live event stream';
+    } catch (e) {
+      console.error('Rule statistics refresh failed:', e);
+      $('#insightsStatsStatus').textContent = 'Stats refresh failed';
+    }
   }
 
 // ========== Requests Tab ==========
@@ -1112,22 +1113,27 @@
   }
 
   async function loadRequests() {
-    try {
-      var params = getFilterParams();
-      params.limit = 500;
-      params.offset = 0;
-      var data = await api.getRequests(params);
-      state.requests = data.results || [];
-      // Clear 后过滤旧数据
-      if (state.clearedAt && state.requests.length > 0) {
-        state.requests = state.requests.filter(function(evt) { return evt.time > state.clearedAt; });
+    if (state.eventsReady) {
+      state.requests = eventStore.snapshot().filter(reqMatchesFilter).slice(-500);
+    } else {
+      try {
+        var params = getFilterParams();
+        params.limit = 500;
+        params.offset = 0;
+        var data = await api.getRequests(params);
+        state.requests = data.results || [];
+      } catch (e) {
+        console.error('Load requests failed:', e);
+        var tbody = $('#reqBody');
+        if (tbody) tbody.innerHTML = '<tr><td colspan="11" style="color:var(--red);text-align:center">Error: ' + escapeHtml(e.message) + '</td></tr>';
+        return;
       }
-      renderRequestTable();
-    } catch (e) {
-      console.error('Load requests failed:', e);
-      var tbody = $('#reqBody');
-      if (tbody) tbody.innerHTML = '<tr><td colspan="11" style="color:var(--red);text-align:center">Error: ' + escapeHtml(e.message) + '</td></tr>';
     }
+    // Clear 后过滤旧数据
+    if (state.clearedAt && state.requests.length > 0) {
+      state.requests = state.requests.filter(function(evt) { return evt.time > state.clearedAt; });
+    }
+    renderRequestTable();
   }
 
   function renderRequestTable() {
@@ -1351,11 +1357,61 @@
     state.scripts.forEach(function (s) {
       sel.appendChild(new Option(s.name || s.id, s.name || s.id));
     });
+    if (cur && !Array.from(sel.options).some(option => option.value === cur)) {
+      sel.appendChild(new Option(cur, cur));
+    }
     if (cur) sel.value = cur;
   }
 
   function initRequestsTab() {
     updateReqScriptFilter();
+  }
+
+  function updateReqTimeFilter() {
+    const button = $('#reqTimeFilter');
+    if (!button) return;
+    if (!state.reqTimeRange) {
+      button.hidden = true;
+      button.textContent = '';
+      return;
+    }
+    const start = fmtTime(new Date(state.reqTimeRange.start).toISOString());
+    const end = fmtTime(new Date(state.reqTimeRange.end).toISOString());
+    button.hidden = false;
+    button.textContent = start + '–' + end + ' ×';
+    button.title = 'Clear cached-event time filter';
+  }
+
+  function clearReqTimeFilter() {
+    state.reqTimeRange = null;
+    updateReqTimeFilter();
+  }
+
+  function drillDownRequests(filters) {
+    updateReqScriptFilter();
+    ['reqFilterType', 'reqFilterScript', 'reqFilterRuleType', 'reqFilterStatus'].forEach(function (id) {
+      const el = $('#' + id);
+      if (el) el.value = '';
+    });
+    $('#reqFilterURL').value = '';
+    if (filters.type) $('#reqFilterType').value = filters.type;
+    if (filters.script) {
+      const scriptFilter = $('#reqFilterScript');
+      if (!Array.from(scriptFilter.options).some(option => option.value === filters.script)) {
+        scriptFilter.appendChild(new Option(filters.script, filters.script));
+      }
+      scriptFilter.value = filters.script;
+    }
+    if (filters.rule_type) $('#reqFilterRuleType').value = filters.rule_type;
+    if (filters.status) $('#reqFilterStatus').value = filters.status;
+    state.reqTimeRange = filters.timeRange || null;
+    state.clearedAt = null;
+    state.reqPaused = false;
+    const pauseButton = $('#btnReqPause');
+    pauseButton.textContent = '⏸ Pause';
+    pauseButton.classList.remove('btn-primary');
+    updateReqTimeFilter();
+    activateTab('requests');
   }
 
   // ========== Resend / Edit & Replay ==========
@@ -1436,6 +1492,7 @@
       if (!el) return;
       el.addEventListener('change', function () {
         state.clearedAt = null; // 改过滤器 = 重新查询，取消 Clear 限制
+        clearReqTimeFilter();
         loadRequests();
       });
     });
@@ -1447,10 +1504,17 @@
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(function () {
           state.clearedAt = null;
+          clearReqTimeFilter();
           loadRequests();
         }, 300);
       });
     }
+
+    const timeFilter = $('#reqTimeFilter');
+    if (timeFilter) timeFilter.addEventListener('click', function () {
+      clearReqTimeFilter();
+      loadRequests();
+    });
 
     var btnTree = $('#btnReqTree');
     if (btnTree) {
@@ -1579,16 +1643,20 @@
 
   async function refreshStatus() {
     try {
-      const status = await api.getStatus();
-      const debug = await api.getDebugStatus();
+      const [status, debug] = await Promise.all([api.getStatus(), api.getDebugStatus()]);
       $('#statUptime').textContent = fmtUptime(debug.uptime_sec);
       $('#statTotalReqs').textContent = fmtNumber(debug.total_requests);
       $('#statTotalErrs').textContent = fmtNumber(debug.total_errors);
       if (debug.conn_pool) { $('#statMitmActive').textContent = debug.conn_pool.active_mitm; $('#statMitmEvicted').textContent = debug.conn_pool.total_evicted; }
-      if (status.rules) { $('#statScripts').textContent = status.rules.enabled_scripts + '/' + status.rules.total_scripts; $('#statRules').textContent = status.rules.total_rules; $('#statHits').textContent = fmtNumber(status.rules.total_hits); }
       if (status.runtime) { $('#statGoroutines').textContent = fmtNumber(status.runtime.goroutines); $('#statHeapAlloc').textContent = fmtBytes(status.runtime.heap_alloc_bytes); $('#statNumGC').textContent = fmtNumber(status.runtime.num_gc); }
       $('#uptimeValue').textContent = '⏱ ' + fmtUptime(debug.uptime_sec);
-      const tbody = $('#topPathsBody');
+    } catch (e) {}
+  }
+
+  async function refreshTopPaths() {
+    const tbody = $('#topPathsBody');
+    try {
+      const debug = await api.getDebugStatus();
       tbody.innerHTML = '';
       (debug.top_paths || []).slice(0, 20).forEach(p => {
         const tr = document.createElement('tr');
@@ -1596,7 +1664,14 @@
         tbody.appendChild(tr);
       });
       if (!debug.top_paths || debug.top_paths.length === 0) tbody.innerHTML = '<tr><td colspan="5" style="color:var(--text-muted);text-align:center;">No data</td></tr>';
-    } catch (e) {}
+    } catch (e) {
+      tbody.innerHTML = '<tr><td colspan="5" class="table-empty">Failed to load Top Paths</td></tr>';
+    }
+  }
+
+  function refreshInsights() {
+    refreshRuleStats();
+    refreshTopPaths();
   }
 
   // ========== Debug Tab ==========
@@ -1807,15 +1882,25 @@
     initDebugActions();
     initReqFilters();
 
+    insights = createInsights({ onDrillDown: drillDownRequests });
+    eventStore.subscribe((events, change) => {
+      insights.updateEvents(events);
+      if (change.type === 'append') onReqEvent(change.event);
+      if (change.type === 'sync' && $('#tab-requests').classList.contains('active')) loadRequests();
+    });
+    window.addEventListener('resize', () => insights.resize());
+
     loadScripts();
     connectSSE();
 
     setInterval(() => loadScripts(), 10000);
-    setInterval(() => { if ($('#tab-status').classList.contains('active')) { refreshStatus(); refreshDiagnostics(); } }, 5000);
-    const btnDiag = $('#btnRefreshDiag');
-    if (btnDiag) btnDiag.addEventListener('click', refreshDiagnostics);
-    initDiagTabs();
-    refreshDiagnostics();
+    setInterval(() => {
+      if ($('#tab-status').classList.contains('active')) refreshStatus();
+      if ($('#tab-insights').classList.contains('active')) refreshInsights();
+    }, 5000);
+    const btnViewRuleHits = $('#btnViewRuleHits');
+    if (btnViewRuleHits) btnViewRuleHits.addEventListener('click', () => drillDownRequests({ type: 'rules' }));
+    refreshRuleStats();
     refreshStatus();
   }
 

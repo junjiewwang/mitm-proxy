@@ -41,6 +41,10 @@
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M3 12h3l2-6 3 12 3-9 2 3h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span>Requests</span>
       </button>
+      <button class="tab" data-tab="insights">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M4 19V9m5 10V5m6 14v-7m5 7V3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M3 19h18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <span>Insights</span>
+      </button>
       <button class="tab" data-tab="status">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M3 12h4l3-8 4 16 3-8h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span>Status</span>
@@ -156,6 +160,8 @@
               <option value="forward">Forward</option>
               <option value="tunnel">Tunnel</option>
               <option value="error">Error</option>
+              <option value="rules">Rule hits (Match + Replay)</option>
+              <option value="other">Other</option>
             </select>
             <select id="reqFilterScript">
               <option value="">所有脚本</option>
@@ -173,8 +179,10 @@
               <option value="3xx">3xx 重定向</option>
               <option value="4xx">4xx 客户端错误</option>
               <option value="5xx">5xx 服务端错误</option>
+              <option value="0">无状态码</option>
             </select>
             <input type="text" id="reqFilterURL" placeholder="搜索 URL..." class="filter-input">
+            <button type="button" class="btn btn-sm req-time-filter" id="reqTimeFilter" hidden></button>
           </div>
           <div class="toolbar-spacer"></div>
           <button class="btn btn-sm" id="btnReqTree">📂 树视图</button>
@@ -262,9 +270,6 @@
           <div class="stat-card"><div class="stat-label">总错误数</div><div class="stat-value stat-error" id="statTotalErrs">--</div></div>
           <div class="stat-card"><div class="stat-label">MITM 活跃</div><div class="stat-value" id="statMitmActive">--</div></div>
           <div class="stat-card"><div class="stat-label">MITM 驱逐</div><div class="stat-value stat-warn" id="statMitmEvicted">--</div></div>
-          <div class="stat-card"><div class="stat-label">规则脚本</div><div class="stat-value" id="statScripts">--</div></div>
-          <div class="stat-card"><div class="stat-label">总规则数</div><div class="stat-value" id="statRules">--</div></div>
-          <div class="stat-card"><div class="stat-label">总命中数</div><div class="stat-value stat-ok" id="statHits">--</div></div>
           <div class="stat-card"><div class="stat-label">Goroutines</div><div class="stat-value" id="statGoroutines">--</div></div>
           <div class="stat-card"><div class="stat-label">内存占用</div><div class="stat-value" id="statHeapAlloc">--</div></div>
           <div class="stat-card"><div class="stat-label">GC 次数</div><div class="stat-value" id="statNumGC">--</div></div>
@@ -274,34 +279,74 @@
           <h4>🔐 CA 证书</h4>
           <div class="ca-status-body" id="caStatusBody">加载中...</div>
         </div>
+      </section>
 
-        <div class="diag-header">
-          <h3 class="section-title">🔍 代理匹配诊断</h3>
-          <button class="btn btn-sm" id="btnRefreshDiag">↻ 刷新</button>
-          <span class="count" id="diagMatchCount">0 matches</span>
+      <!-- ============ Insights Tab ============ -->
+      <section id="tab-insights" class="tab-content">
+        <div class="status-grid insights-summary-grid">
+          <div class="stat-card"><div class="stat-label">规则脚本</div><div class="stat-value" id="statScripts">--</div></div>
+          <div class="stat-card"><div class="stat-label">总规则数</div><div class="stat-value" id="statRules">--</div></div>
+          <div class="stat-card"><div class="stat-label">总命中数</div><div class="stat-value stat-ok" id="statHits">--</div></div>
+          <div class="stat-card"><div class="stat-label">缓存事件</div><div class="stat-value" id="insightsEventCount">0</div></div>
         </div>
 
-        <div class="diag-script-cards" id="diagScriptCards"></div>
+        <section class="insights-section" aria-labelledby="insightsTitle">
+          <div class="insights-header">
+            <div>
+              <h3 class="section-title" id="insightsTitle">Traffic & Rules</h3>
+              <p class="insights-subtitle">从最近缓存事件定位流量与命中分布；脚本排行为进程累计值。</p>
+            </div>
+            <div class="insights-actions">
+              <span class="count" id="insightsStatsStatus" role="status">Live event stream</span>
+              <button type="button" class="btn btn-sm" id="btnViewRuleHits">View all rule hits →</button>
+            </div>
+          </div>
 
-        <div class="diag-tabs">
-          <button class="diag-tab active" data-tab="proxy">Proxy 代理</button>
-          <button class="diag-tab" data-tab="script">Script 脚本</button>
-        </div>
+          <article class="panel insight-panel insight-panel-trend">
+            <header class="insight-panel-header">
+              <div>
+                <h4>Traffic trend</h4>
+                <span class="insight-scope">Recent buffer · 30 one-minute buckets</span>
+              </div>
+              <span class="insight-total" id="trendTotal">0 in view</span>
+            </header>
+            <div class="trend-chart" id="trafficTrendChart" role="img" aria-label="最近缓存事件按分钟和类型统计的趋势图"></div>
+            <div class="trend-drilldown" aria-label="趋势图键盘明细查询">
+              <select id="trendTypeFilter" class="insight-select" aria-label="趋势事件类型">
+                <option value="">All types</option>
+                <option value="match">Match</option>
+                <option value="replay">Replay</option>
+                <option value="forward">Forward</option>
+                <option value="tunnel">Tunnel</option>
+                <option value="error">Error</option>
+                <option value="other">Other</option>
+              </select>
+              <select id="trendBucketFilter" class="insight-select insight-bucket-select" aria-label="趋势时间桶"></select>
+              <button type="button" class="btn btn-sm" id="btnTrendDrillDown">View requests →</button>
+            </div>
+          </article>
 
-        <div class="panel diag-panel">
-          <table class="data-table diag-table">
-            <thead><tr>
-              <th style="width:90px">时间</th>
-              <th style="width:60px">方法</th>
-              <th>来源 URL</th>
-              <th style="width:200px">→ 目标</th>
-              <th style="width:140px">脚本</th>
-              <th style="width:60px">状态</th>
-              <th style="width:70px">耗时</th>
-            </tr></thead>
-            <tbody id="diagMatchBody"><tr><td colspan="7" style="color:var(--text-muted);text-align:center;padding:20px">加载中...</td></tr></tbody>
-          </table>
-        </div>
+          <div class="insights-secondary-grid">
+            <article class="panel insight-panel">
+              <header class="insight-panel-header">
+                <div><h4>Script hits</h4><span class="insight-scope">Process cumulative · Top 8</span></div>
+              </header>
+              <div class="insight-bar-list" id="scriptHitRanking"></div>
+            </article>
+            <article class="panel insight-panel">
+              <header class="insight-panel-header">
+                <div><h4>Rule types</h4><span class="insight-scope">Match + Replay · Recent buffer</span></div>
+              </header>
+              <div class="insight-bar-list" id="ruleTypeDistribution"></div>
+            </article>
+            <article class="panel insight-panel">
+              <header class="insight-panel-header">
+                <div><h4>Match outcomes</h4><span class="insight-scope">Match + Replay · Recent buffer</span></div>
+              </header>
+              <div class="insight-bar-list" id="outcomeDistribution"></div>
+            </article>
+          </div>
+        </section>
 
         <h3 class="section-title" style="margin-top:12px">Top Paths</h3>
         <table class="data-table">
@@ -344,6 +389,7 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-<script src="app.js"></script>
+<script src="vendor/echarts.min.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>
